@@ -1,0 +1,29 @@
+# Gradle / Android build outputs
+.gradle/
+build/
+app/build/
+
+# Local machine config
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Kotlin / Java generated files
+.kotlin/
+captures/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Vendored dictionary source should not keep its nested git metadata.
+tools/ECDICT/.git/
+tools/ECDICT/stardict.7z
+tools/ECDICT/
