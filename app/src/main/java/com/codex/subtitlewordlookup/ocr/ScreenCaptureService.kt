@@ -6,7 +6,9 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
@@ -20,6 +22,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.WindowManager
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -37,13 +40,13 @@ class ScreenCaptureService : Service() {
     private var captureDensityDpi = 0
     private var capturePending = false
     private var captureAttempts = 0
+    private var foregroundStarted = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
-        startForeground(NOTIFICATION_ID, notification())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -72,6 +75,7 @@ class ScreenCaptureService : Service() {
         } ?: return
 
         releaseProjection()
+        ensureForegroundStarted()
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         mediaProjection = manager.getMediaProjection(resultCode, data).also { projection ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -87,6 +91,20 @@ class ScreenCaptureService : Service() {
             }
         }
         createVirtualDisplay()
+    }
+
+    private fun ensureForegroundStarted() {
+        if (foregroundStarted) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification())
+        }
+        foregroundStarted = true
     }
 
     private fun createVirtualDisplay() {
@@ -215,58 +233,176 @@ class ScreenCaptureService : Service() {
     }
 
     private fun recognize(bitmap: Bitmap) {
-        val image = InputImage.fromBitmap(bitmap, 0)
+        recognizeAttempts(
+            source = bitmap,
+            rotations = OCR_ROTATIONS,
+            results = mutableListOf()
+        )
+    }
+
+    private fun recognizeAttempts(
+        source: Bitmap,
+        rotations: List<Int>,
+        results: MutableList<OcrAttemptResult>
+    ) {
+        val rotation = rotations.firstOrNull() ?: run {
+            val best = results.maxByOrNull { it.selectedWords(source.width, source.height).englishWordCount() }
+            val words = best?.selectedWords(source.width, source.height).orEmpty()
+            Log.d(TAG, "OCR selected rotation=${best?.rotation} words=${words.map { it.lookupText }}")
+            if (words.isEmpty()) {
+                Log.d(TAG, "OCR no subtitle words. Attempts=${results.map { it.summary(source.width, source.height) }}")
+            }
+            OcrBus.publish(words)
+            return
+        }
+        val rotatedBitmap = source.rotated(rotation)
+        val image = InputImage.fromBitmap(rotatedBitmap, 0)
         recognizer.process(image)
             .addOnSuccessListener { result ->
-                val candidates = result.textBlocks
-                    .flatMap { it.lines }
-                    .mapNotNull { line ->
-                        val lineBounds = line.boundingBox ?: mergedBounds(line.elements.mapNotNull { it.boundingBox })
-                        if (lineBounds == null) {
-                            val text = line.text.trim()
-                            val lookupText = cleanLookupText(text)
-                            return@mapNotNull if (lookupText.any { it.isLetter() }) {
-                                val fallbackBounds = Rect(
-                                    bitmap.width / 4,
-                                    (bitmap.height * 0.72f).toInt(),
-                                    bitmap.width * 3 / 4,
-                                    (bitmap.height * 0.78f).toInt()
-                                )
-                                OcrLineCandidate(
-                                    words = listOf(
-                                        RecognizedWord(
-                                            text = text,
-                                            lookupText = lookupText,
-                                            bounds = fallbackBounds,
-                                            lineBounds = fallbackBounds,
-                                            fontSizePx = fallbackBounds.height().coerceAtLeast(24)
-                                        )
-                                    ),
-                                    bounds = fallbackBounds,
-                                    rawText = text
-                                )
-                            } else {
-                                null
-                            }
-                        }
-                        val fontSizePx = lineBounds.height().coerceAtLeast(18)
-                        val words = recognizedWordsForLineText(line.text, lineBounds, fontSizePx)
-                            .ifEmpty {
-                                correctLineWords(
-                                    line.elements.flatMap { element ->
-                                        recognizedWordsForElement(element, lineBounds, fontSizePx)
-                                    }
-                                )
-                            }
-                        if (words.isEmpty()) null else OcrLineCandidate(words, lineBounds, line.text.trim())
-                    }
-                val words = subtitleCandidates(candidates, bitmap.width, bitmap.height)
-                    .flatMap { it.words }
-                OcrBus.publish(words)
+                val attempt = OcrAttemptResult(
+                    rotation = rotation,
+                    candidates = result.toLineCandidates(rotatedBitmap.width, rotatedBitmap.height)
+                        .map { it.toSourceCoordinates(rotation, source.width, source.height) }
+                )
+                results += attempt
+                Log.d(TAG, attempt.summary(source.width, source.height))
+
+                val selectedWords = attempt.selectedWords(source.width, source.height)
+                if (selectedWords.englishWordCount() >= EARLY_OCR_WORD_COUNT) {
+                    if (rotatedBitmap !== source) rotatedBitmap.recycle()
+                    Log.d(TAG, "OCR early selected rotation=$rotation words=${selectedWords.map { it.lookupText }}")
+                    OcrBus.publish(selectedWords)
+                    return@addOnSuccessListener
+                }
+
+                if (rotatedBitmap !== source) rotatedBitmap.recycle()
+                recognizeAttempts(source, rotations.drop(1), results)
             }
             .addOnFailureListener {
-                OcrBus.publishFailure("OCR 识别失败，请稍后再试")
+                Log.w(TAG, "OCR attempt failed rotation=$rotation", it)
+                if (rotatedBitmap !== source) rotatedBitmap.recycle()
+                if (results.isEmpty() && rotations.size == 1) {
+                    OcrBus.publishFailure("OCR 识别失败，请稍后再试")
+                } else {
+                    recognizeAttempts(source, rotations.drop(1), results)
+                }
             }
+    }
+
+    private fun OcrAttemptResult.selectedWords(bitmapWidth: Int, bitmapHeight: Int): List<RecognizedWord> {
+        return subtitleCandidates(candidates, bitmapWidth, bitmapHeight)
+            .flatMap { candidate -> candidate.words }
+    }
+
+    private fun OcrAttemptResult.summary(bitmapWidth: Int, bitmapHeight: Int): String {
+        val selected = selectedWords(bitmapWidth, bitmapHeight)
+        val candidateSummaries = candidates
+            .sortedByDescending { it.words.englishWordCount() }
+            .take(5)
+            .map { "${it.rawText}:${it.words.map { word -> word.lookupText }}" }
+        return "OCR rotation=$rotation candidates=${candidates.size} selected=${selected.map { it.lookupText }} top=$candidateSummaries"
+    }
+
+    private fun List<RecognizedWord>.englishWordCount(): Int {
+        return count { it.lookupText.any { ch -> ch.isLetter() } }
+    }
+
+    private fun Text.toLineCandidates(bitmapWidth: Int, bitmapHeight: Int): List<OcrLineCandidate> {
+        return textBlocks
+            .flatMap { it.lines }
+            .mapNotNull { line ->
+                val lineBounds = line.boundingBox ?: mergedBounds(line.elements.mapNotNull { it.boundingBox })
+                if (lineBounds == null) {
+                    val text = line.text.trim()
+                    val lookupText = cleanLookupText(text)
+                    return@mapNotNull if (lookupText.any { it.isLetter() }) {
+                        val fallbackBounds = Rect(
+                            bitmapWidth / 4,
+                            (bitmapHeight * 0.72f).toInt(),
+                            bitmapWidth * 3 / 4,
+                            (bitmapHeight * 0.78f).toInt()
+                        )
+                        OcrLineCandidate(
+                            words = listOf(
+                                RecognizedWord(
+                                    text = text,
+                                    lookupText = lookupText,
+                                    bounds = fallbackBounds,
+                                    lineBounds = fallbackBounds,
+                                    fontSizePx = fallbackBounds.height().coerceAtLeast(24)
+                                )
+                            ),
+                            bounds = fallbackBounds,
+                            rawText = text
+                        )
+                    } else {
+                        null
+                    }
+                }
+                val fontSizePx = lineBounds.height().coerceAtLeast(18)
+                val words = recognizedWordsForLineText(line.text, lineBounds, fontSizePx)
+                    .ifEmpty {
+                        correctLineWords(
+                            line.elements.flatMap { element ->
+                                recognizedWordsForElement(element, lineBounds, fontSizePx)
+                            }
+                        )
+                    }
+                if (words.isEmpty()) null else OcrLineCandidate(words, lineBounds, line.text.trim())
+            }
+    }
+
+    private fun Bitmap.rotated(rotation: Int): Bitmap {
+        if (rotation == 0) return this
+        val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+        return Bitmap.createBitmap(this, 0, 0, width, height, matrix, true)
+    }
+
+    private fun OcrLineCandidate.toSourceCoordinates(rotation: Int, sourceWidth: Int, sourceHeight: Int): OcrLineCandidate {
+        if (rotation == 0) return this
+        val mappedBounds = bounds.fromRotatedCoordinates(rotation, sourceWidth, sourceHeight)
+        return copy(
+            bounds = mappedBounds,
+            words = words.map { word ->
+                val mappedLineBounds = word.lineBounds.fromRotatedCoordinates(rotation, sourceWidth, sourceHeight)
+                val mappedWordBounds = word.bounds.fromRotatedCoordinates(rotation, sourceWidth, sourceHeight)
+                word.copy(
+                    bounds = mappedWordBounds,
+                    lineBounds = mappedLineBounds,
+                    fontSizePx = maxOf(mappedWordBounds.height(), mappedWordBounds.width()).coerceAtLeast(18)
+                )
+            }
+        )
+    }
+
+    private fun Rect.fromRotatedCoordinates(rotation: Int, sourceWidth: Int, sourceHeight: Int): Rect {
+        val points = listOf(
+            left to top,
+            right to top,
+            right to bottom,
+            left to bottom
+        ).map { (x, y) -> pointFromRotatedCoordinates(x, y, rotation, sourceWidth, sourceHeight) }
+        return Rect(
+            points.minOf { it.first }.coerceIn(0, sourceWidth),
+            points.minOf { it.second }.coerceIn(0, sourceHeight),
+            points.maxOf { it.first }.coerceIn(0, sourceWidth),
+            points.maxOf { it.second }.coerceIn(0, sourceHeight)
+        )
+    }
+
+    private fun pointFromRotatedCoordinates(
+        x: Int,
+        y: Int,
+        rotation: Int,
+        sourceWidth: Int,
+        sourceHeight: Int
+    ): Pair<Int, Int> {
+        return when (rotation) {
+            90 -> y to sourceHeight - x
+            180 -> sourceWidth - x to sourceHeight - y
+            270 -> sourceWidth - y to x
+            else -> x to y
+        }
     }
 
     private fun cleanLookupText(text: String): String {
@@ -483,17 +619,21 @@ class ScreenCaptureService : Service() {
     private fun relaxedSubtitleCandidates(candidates: List<OcrLineCandidate>): List<OcrLineCandidate> {
         val usable = candidates
             .filter { candidate ->
-                candidate.words.count { it.lookupText.any { ch -> ch.isLetter() } } >= 2 &&
+                candidate.words.englishWordCount() >= 1 &&
                     !looksLikeVideoUi(candidate.rawText)
             }
-            .sortedByDescending { it.words.size }
+            .sortedWith(
+                compareByDescending<OcrLineCandidate> { it.words.englishWordCount() }
+                    .thenByDescending { it.bounds.bottom }
+            )
         if (usable.isEmpty()) return emptyList()
 
         val best = usable.first()
         val tolerance = maxOf(best.bounds.height() * 5, 72)
-        return usable
+        val nearby = usable
             .filter { abs(it.bounds.centerY() - best.bounds.centerY()) <= tolerance }
             .sortedBy { it.bounds.top }
+        return nearby.ifEmpty { listOf(best) }
     }
 
     private fun subtitleScore(candidate: OcrLineCandidate, bitmapWidth: Int, bitmapHeight: Int): Int {
@@ -593,6 +733,9 @@ class ScreenCaptureService : Service() {
         private const val CAPTURE_RETRY_DELAY_MS = 120L
         private const val SUBTITLE_MIN_SCORE = 72
         private const val SUBTITLE_SECONDARY_SCORE = 55
+        private const val EARLY_OCR_WORD_COUNT = 2
+        private const val TAG = "ScreenCaptureService"
+        private val OCR_ROTATIONS = listOf(0, 90, 270)
         private val WORD_WITH_PUNCTUATION = Regex("[A-Za-z]+(?:['-][A-Za-z]+)?[.,!?;:]*")
         private val VIDEO_UI_WORDS = setOf(
             "subscribe",
@@ -714,4 +857,9 @@ private data class OcrLineCandidate(
     val words: List<RecognizedWord>,
     val bounds: Rect,
     val rawText: String
+)
+
+private data class OcrAttemptResult(
+    val rotation: Int,
+    val candidates: List<OcrLineCandidate>
 )

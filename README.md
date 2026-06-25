@@ -9,11 +9,51 @@
 - Google ML Kit 英文 OCR
 - 竖屏、横屏字幕识别适配
 - 识别结果以高亮文字覆盖显示，支持手动关闭
-- 点击英文单词查看中文释义、音标、例句
+- 点击英文单词或整行短语查看中文释义、音标、例句
 - 内置离线英汉词典数据库，支持几十万词条本地查询
 - 简单词形还原，支持常见复数、过去式、进行时等形态
-- 生词本功能，按日期记录查过的单词
+- 生词本功能，按日期统计查过的单词和短语，可进入某一天查看明细
 - 可设置识别结果停留时间
+
+## 版本说明
+
+### v0.2.0
+
+- 生词本改为按日期汇总，首页显示每天查过的单词/短语数量，点击日期可查看当天明细和查询次数。
+- 字幕识别结果新增短语层，支持点击整行短语查询，也保留单词点查。
+- 优化 YouTube 横屏和机翻字幕识别：增加多角度 OCR，放宽字幕候选筛选，减少有字幕但识别不到的情况。
+- 优化识别结果点击命中范围，降低点击单词/短语时被 YouTube 控件抢走的概率。
+- 修复横竖屏切换后悬浮“识别”按钮可能跑出屏幕的问题。
+
+### v0.1.0
+
+- 初始版本：悬浮识别、屏幕 OCR、离线词典点词和基础生词本。
+
+## 下载安装
+
+普通用户不需要自己编译源码，可以直接从 GitHub Releases 下载 APK：
+
+1. 打开仓库右侧的 `Releases`。
+2. 下载最新版本里的 `subtitle-word-lookup.apk`。
+3. 传到 Android 手机并安装。
+4. 如果系统提示“未知来源应用”，请允许浏览器或文件管理器安装 APK。
+
+如果 Releases 暂时还没有 APK，说明维护者还没有发布版本。开发者可以在 GitHub Actions 里手动运行 `Android Release APK` 工作流，或推送 `v0.1.0` 这类版本标签自动生成 Release。
+
+## 浏览器版工具
+
+如果你想在电脑浏览器或 iPad Safari 的 YouTube 网页版上使用，可以尝试仓库里的浏览器字幕点词工具：
+
+```text
+web-tools/youtube-caption-helper/
+```
+
+它不做屏幕 OCR，而是直接读取 YouTube 网页播放器已经显示的字幕文本，因此在网页 YouTube 上通常比截图识别更准确。
+
+- Chrome / Edge：加载 `web-tools/youtube-caption-helper/extension` 作为开发者扩展。
+- iPad Safari：尝试使用 `web-tools/youtube-caption-helper/bookmarklet.txt` 里的书签脚本。
+
+详细说明见 `web-tools/youtube-caption-helper/README.md`。
 
 ## 使用演示
 
@@ -23,8 +63,8 @@
 4. 点击“启动悬浮点词”。
 5. 打开 YouTube 或其他视频 App，并显示英文字幕。
 6. 点击屏幕上的“识别”悬浮按钮。
-7. App 会识别当前画面中的英文字幕，并在原文附近显示青色可点击单词。
-8. 点击不认识的单词，查看中文释义。
+7. App 会识别当前画面中的英文字幕，并在原文附近显示青色可点击单词和黄色可点击短语。
+8. 点击不认识的单词或短语，查看中文释义。
 9. 继续点击同一句里的其他单词，或点击右上角 `×` 手动关闭本次识别结果。
 10. 回到 App，打开“查看生词本”，按日期查看查过的单词。
 
@@ -63,6 +103,19 @@ cd subtitle-word-lookup-debug
 ```text
 app/build/outputs/apk/debug/app-debug.apk
 ```
+
+## 发布 APK
+
+本仓库已配置 GitHub Actions 自动构建 APK。
+
+发布一个新版本：
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+GitHub Actions 会自动构建 `subtitle-word-lookup.apk` 并上传到对应的 GitHub Release。
 
 ## 目录结构
 
