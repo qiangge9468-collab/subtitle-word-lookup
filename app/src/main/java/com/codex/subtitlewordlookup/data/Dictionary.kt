@@ -3,6 +3,7 @@ package com.codex.subtitlewordlookup.data
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import java.io.File
+import java.util.Locale
 
 data class WordMeaning(
     val word: String,
@@ -122,7 +123,10 @@ class Dictionary(context: Context) {
     )
 
     fun lookup(rawWord: String): WordMeaning {
-        val cleaned = rawWord.lowercase().replace(Regex("[^a-z']"), "")
+        val cleaned = cleanLookupTerm(rawWord)
+        if (cleaned.contains(' ')) {
+            return lookupPhrase(cleaned, rawWord)
+        }
         lookupDatabase(cleaned)?.let { return it }
         val direct = entries[cleaned]
         if (direct != null) return direct
@@ -139,6 +143,36 @@ class Dictionary(context: Context) {
         return WordMeaning(
             word = cleaned.ifBlank { rawWord },
             meaning = "本地小词库暂未收录。后续版本可接入完整离线词典或在线词典。"
+        )
+    }
+
+    private fun lookupPhrase(cleaned: String, rawText: String): WordMeaning {
+        PhraseLibrary.lookup(cleaned)?.let { phrase ->
+            return WordMeaning(
+                word = phrase.canonical,
+                meaning = phrase.meaning,
+                example = phrase.example
+            )
+        }
+        lookupDatabase(cleaned)?.let { return it }
+        entries[cleaned]?.let { return it }
+
+        val wordHints = cleaned
+            .split(' ')
+            .mapNotNull { word ->
+                lookupDatabase(word) ?: entries[word] ?: entries[guessLemma(word)]
+            }
+            .take(4)
+
+        val hintText = if (wordHints.isEmpty()) {
+            "No local phrase entry yet."
+        } else {
+            wordHints.joinToString("\n") { "${it.word}: ${it.meaning}" }
+        }
+
+        return WordMeaning(
+            word = cleaned.ifBlank { rawText },
+            meaning = "Phrase / subtitle segment\n$hintText"
         )
     }
 
@@ -169,5 +203,14 @@ class Dictionary(context: Context) {
             word.endsWith("s") && word.length > 3 -> word.dropLast(1)
             else -> word
         }
+    }
+
+    private fun cleanLookupTerm(text: String): String {
+        return text
+            .lowercase(Locale.US)
+            .replace(Regex("[\u2018\u2019\u201B\u2032]"), "'")
+            .replace(Regex("[^a-z'\\-\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 }

@@ -6,10 +6,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.IBinder
@@ -24,6 +26,8 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.codex.subtitlewordlookup.MainActivity
 import com.codex.subtitlewordlookup.data.Dictionary
+import com.codex.subtitlewordlookup.data.PhraseLibrary
+import com.codex.subtitlewordlookup.data.PhraseMatch
 import com.codex.subtitlewordlookup.data.VocabularyBook
 import com.codex.subtitlewordlookup.ocr.OcrBus
 import com.codex.subtitlewordlookup.ocr.OcrResult
@@ -38,6 +42,7 @@ class OverlayService : Service() {
     private lateinit var captureButton: TextView
     private lateinit var dictionary: Dictionary
     private lateinit var vocabularyBook: VocabularyBook
+    private var captureButtonParams: WindowManager.LayoutParams? = null
     private var wordLayer: FrameLayout? = null
     private var definitionCard: View? = null
     private val ocrListener: (OcrResult) -> Unit = { result -> handleOcrResult(result) }
@@ -69,6 +74,13 @@ class OverlayService : Service() {
         return START_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        captureButtonParams?.let { params ->
+            captureButton.post { keepViewInBounds(captureButton, params) }
+        }
+    }
+
     private fun addCaptureButton() {
         captureButton = TextView(this).apply {
             text = "识别"
@@ -96,8 +108,10 @@ class OverlayService : Service() {
             x = 28
             y = 180
         }
+        captureButtonParams = params
         makeDraggable(captureButton, params)
         windowManager.addView(captureButton, params)
+        captureButton.post { keepViewInBounds(captureButton, params) }
     }
 
     private fun handleOcrResult(result: OcrResult) {
@@ -135,7 +149,7 @@ class OverlayService : Service() {
         val rowGap = if (isPortrait()) 8 else 6
         val displayWords = mutableListOf<DisplayWord>()
         rowGroups(rows).forEach { group ->
-            val groupHeight = group.sumOf { it.height } + rowGap * (group.size - 1).coerceAtLeast(0)
+            val groupHeight = group.sumOf { rowDisplayHeight(it) } + rowGap * (group.size - 1).coerceAtLeast(0)
             val sourceTop = group.minOf { it.sourceTop }
             val sourceBottom = group.maxOf { it.sourceBottom }
             val safeGap = if (isPortrait()) max(groupHeight / 2, 44) else max(group.maxOf { it.height } / 2, 26)
@@ -146,21 +160,77 @@ class OverlayService : Service() {
             }
             var nextTop = top
             group.forEach { row ->
-                displayWords += displayWordsForRow(row, nextTop)
-                nextTop += row.height + rowGap
+                val phraseMatches = rowPhraseMatches(row)
+                val phraseHeight = phraseRowHeight(row, phraseMatches)
+                displayWords += displayPhrasesForRow(row, nextTop, phraseMatches)
+                val wordTop = nextTop + if (phraseMatches.isEmpty()) 0 else phraseHeight + 4
+                displayWords += displayWordsForRow(row, wordTop)
+                nextTop += rowDisplayHeight(row) + rowGap
             }
         }
 
+        val overlayView = WordOverlayView(this, displayWords, ::showDefinition).apply {
+            setOffset(wordLayerOffsetX(), wordLayerOffsetY())
+        }
         layer.addView(
-            WordOverlayView(this, displayWords, ::showDefinition),
+            overlayView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        addWordLayerDragHandle(layer, overlayView)
         addWordLayerCloseButton(layer)
 
         layer.postDelayed({ clearWordLayer() }, wordLayerTimeoutMs())
+    }
+
+    private fun addWordLayerDragHandle(layer: FrameLayout, overlayView: WordOverlayView) {
+        val handle = TextView(this).apply {
+            text = "拖动"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(0xFF00F5FF.toInt())
+            setBackgroundColor(0xCC102027.toInt())
+            setPadding(18, 8, 18, 8)
+        }
+        var downRawX = 0f
+        var downRawY = 0f
+        var startOffsetX = 0
+        var startOffsetY = 0
+        handle.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startOffsetX = overlayView.offsetX
+                    startOffsetY = overlayView.offsetY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val nextX = startOffsetX + (event.rawX - downRawX).toInt()
+                    val nextY = startOffsetY + (event.rawY - downRawY).toInt()
+                    overlayView.setOffset(clampWordLayerOffsetX(nextX), clampWordLayerOffsetY(nextY))
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    saveWordLayerOffset(overlayView.offsetX, overlayView.offsetY)
+                    true
+                }
+                else -> false
+            }
+        }
+        layer.addView(
+            handle,
+            FrameLayout.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                topMargin = 28
+                leftMargin = 28
+            }
+        )
     }
 
     private fun addWordLayerCloseButton(layer: FrameLayout) {
@@ -217,7 +287,7 @@ class OverlayService : Service() {
         }
         windowManager.addView(card, params)
         definitionCard = card
-        card.postDelayed({ removeView(card) }, 3200)
+        card.postDelayed({ removeView(card) }, definitionCardTimeoutMs())
     }
 
     private fun clearWordLayer() {
@@ -268,13 +338,33 @@ class OverlayService : Service() {
                     moved = moved || kotlin.math.abs(dx) > 6 || kotlin.math.abs(dy) > 6
                     params.x = startX - dx.toInt()
                     params.y = startY + dy.toInt()
-                    windowManager.updateViewLayout(view, params)
+                    keepViewInBounds(view, params)
                     true
                 }
-                MotionEvent.ACTION_UP -> moved
+                MotionEvent.ACTION_UP -> {
+                    keepViewInBounds(view, params)
+                    moved
+                }
                 else -> false
             }
         }
+    }
+
+    private fun keepViewInBounds(view: View, params: WindowManager.LayoutParams) {
+        val metrics = resources.displayMetrics
+        val margin = dpPx(12f)
+        val viewWidth = max(view.width, dpPx(72f))
+        val viewHeight = max(view.height, dpPx(48f))
+        val maxX = max(margin, metrics.widthPixels - viewWidth - margin)
+        val maxY = max(margin, metrics.heightPixels - viewHeight - margin)
+        params.x = params.x.coerceIn(margin, maxX)
+        params.y = params.y.coerceIn(margin, maxY)
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+
+    private fun dpPx(value: Float): Int {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
+            .roundToInt()
     }
 
     private fun removeView(view: View?) {
@@ -302,6 +392,47 @@ class OverlayService : Service() {
         return seconds * 1000L
     }
 
+    private fun definitionCardTimeoutMs(): Long {
+        val seconds = getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE)
+            .getInt(
+                MainActivity.KEY_DEFINITION_CARD_TIMEOUT_SECONDS,
+                MainActivity.DEFAULT_DEFINITION_CARD_TIMEOUT_SECONDS
+            )
+            .coerceIn(
+                MainActivity.MIN_DEFINITION_CARD_TIMEOUT_SECONDS,
+                MainActivity.MAX_DEFINITION_CARD_TIMEOUT_SECONDS
+            )
+        return seconds * 1000L
+    }
+
+    private fun wordLayerOffsetX(): Int {
+        return getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE)
+            .getInt(KEY_WORD_LAYER_OFFSET_X, 0)
+            .let(::clampWordLayerOffsetX)
+    }
+
+    private fun wordLayerOffsetY(): Int {
+        return getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE)
+            .getInt(KEY_WORD_LAYER_OFFSET_Y, 0)
+            .let(::clampWordLayerOffsetY)
+    }
+
+    private fun saveWordLayerOffset(offsetX: Int, offsetY: Int) {
+        getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_WORD_LAYER_OFFSET_X, clampWordLayerOffsetX(offsetX))
+            .putInt(KEY_WORD_LAYER_OFFSET_Y, clampWordLayerOffsetY(offsetY))
+            .apply()
+    }
+
+    private fun clampWordLayerOffsetX(offset: Int): Int {
+        return offset.coerceIn(-currentScreenWidth() / 2, currentScreenWidth() / 2)
+    }
+
+    private fun clampWordLayerOffsetY(offset: Int): Int {
+        return offset.coerceIn(-currentScreenHeight() / 2, currentScreenHeight() / 2)
+    }
+
     private fun overlayTextSizePx(word: RecognizedWord): Float {
         val scale = if (isPortrait()) 0.92f else 0.95f
         return (word.fontSizePx * scale).coerceIn(10f, 58f)
@@ -326,12 +457,71 @@ class OverlayService : Service() {
                 top = top,
                 width = min(max(textWidth.roundToInt(), 40), maxWidth),
                 height = row.height,
-                textSizePx = overlayTextSizePx(word)
+                textSizePx = overlayTextSizePx(word),
+                isPhrase = false
             )
             val spaceWidth = paint.measureText("  ").coerceAtLeast(row.height * 0.36f)
             cursor += textWidth + spaceWidth
         }
         return result
+    }
+
+    private fun displayPhrasesForRow(
+        row: WordRow,
+        phraseTop: Int,
+        matches: List<PhraseMatch>
+    ): List<DisplayWord> {
+        if (matches.isEmpty()) return emptyList()
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            isFakeBoldText = true
+            textSize = phraseTextSizePx(row)
+        }
+        val screenWidth = currentScreenWidth()
+        val height = phraseRowHeight(row, matches)
+        var cursor = row.lineLeft.coerceAtLeast(0).toFloat()
+        val result = mutableListOf<DisplayWord>()
+        matches.forEach { match ->
+            val displayText = match.text.replace(Regex("\\s+"), " ").trim()
+            if (displayText.isBlank()) return@forEach
+            val width = max(paint.measureText(displayText).roundToInt(), 64)
+            if (cursor + width > screenWidth) return@forEach
+            val left = cursor.roundToInt()
+            val phraseWord = RecognizedWord(
+                text = displayText,
+                lookupText = match.definition.canonical,
+                bounds = Rect(left, phraseTop, left + width, phraseTop + height),
+                lineBounds = Rect(left, row.sourceTop, left + width, row.sourceBottom),
+                fontSizePx = row.height
+            )
+            result += DisplayWord(
+                word = phraseWord,
+                left = left,
+                top = phraseTop,
+                width = width,
+                height = height,
+                textSizePx = paint.textSize,
+                isPhrase = true
+            )
+            cursor += width + paint.measureText("   ")
+        }
+        return result
+    }
+
+    private fun rowPhraseMatches(row: WordRow): List<PhraseMatch> {
+        return PhraseLibrary.findMatches(row.words.map { it.lookupText })
+    }
+
+    private fun phraseRowHeight(row: WordRow, matches: List<PhraseMatch>): Int {
+        return if (matches.isEmpty()) 0 else max((phraseTextSizePx(row) * 1.28f).roundToInt(), 40)
+    }
+
+    private fun phraseTextSizePx(row: WordRow): Float {
+        return (row.height * 0.82f).coerceIn(18f, 48f)
+    }
+
+    private fun rowDisplayHeight(row: WordRow): Int {
+        val matches = rowPhraseMatches(row)
+        return row.height + if (matches.isEmpty()) 0 else phraseRowHeight(row, matches) + 4
     }
 
     private fun wordRows(words: List<RecognizedWord>): List<WordRow> {
@@ -350,14 +540,37 @@ class OverlayService : Service() {
             val rowHeight = rowWords.maxOf { word ->
                 max(max(word.lineBounds.height(), word.bounds.height()) + 12, 40)
             }
+            val vertical = isPortrait() && isVerticalSubtitleRow(rowWords)
+            val sortedRowWords = sortedWordsForRow(rowWords, vertical)
             WordRow(
-                words = rowWords.sortedBy { it.bounds.left },
+                words = sortedRowWords,
                 height = rowHeight,
                 sourceTop = rowWords.minOf { it.lineBounds.top },
                 sourceBottom = rowWords.maxOf { it.lineBounds.bottom },
-                lineLeft = rowWords.minOf { it.lineBounds.left }
+                lineLeft = rowWords.minOf { it.lineBounds.left },
+                vertical = vertical
             )
         }
+    }
+
+    private fun sortedWordsForRow(rowWords: List<RecognizedWord>, vertical: Boolean): List<RecognizedWord> {
+        if (!vertical) return rowWords.sortedBy { it.bounds.left }
+        val averageWordWidth = rowWords.map { max(it.bounds.width(), it.lineBounds.width()) }.average().toFloat()
+        val columnTolerance = (averageWordWidth * 0.35f).roundToInt().coerceIn(14, 26)
+        val columns = mutableListOf<MutableList<RecognizedWord>>()
+        rowWords.sortedByDescending { it.bounds.centerX() }.forEach { word ->
+            val centerX = word.bounds.centerX()
+            val lastColumn = columns.lastOrNull()
+            val lastColumnCenter = lastColumn?.map { it.bounds.centerX() }?.average()
+            if (lastColumnCenter == null || kotlin.math.abs(lastColumnCenter - centerX) > columnTolerance) {
+                columns += mutableListOf(word)
+            } else {
+                lastColumn += word
+            }
+        }
+        return columns
+            .sortedByDescending { column -> column.map { it.bounds.centerX() }.average() }
+            .flatMap { column -> column.sortedBy { it.bounds.top } }
     }
 
     private fun rowGroups(rows: List<WordRow>): List<List<WordRow>> {
@@ -380,7 +593,23 @@ class OverlayService : Service() {
 
     private fun sameSubtitleLine(a: RecognizedWord, b: RecognizedWord): Boolean {
         val tolerance = max(max(a.lineBounds.height(), b.lineBounds.height()) / 2, 8)
-        return kotlin.math.abs(a.lineBounds.centerY() - b.lineBounds.centerY()) <= tolerance
+        val sameHorizontalLine = kotlin.math.abs(a.lineBounds.centerY() - b.lineBounds.centerY()) <= tolerance
+        if (sameHorizontalLine) return true
+        if (!isPortrait()) return false
+
+        val xTolerance = max(max(a.lineBounds.width(), b.lineBounds.width()), 18)
+        val verticalGap = max(0, max(a.lineBounds.top, b.lineBounds.top) - min(a.lineBounds.bottom, b.lineBounds.bottom))
+        return kotlin.math.abs(a.lineBounds.centerX() - b.lineBounds.centerX()) <= xTolerance &&
+            verticalGap <= max(max(a.lineBounds.height(), b.lineBounds.height()) * 2, 80)
+    }
+
+    private fun isVerticalSubtitleRow(words: List<RecognizedWord>): Boolean {
+        if (words.size < 2) return false
+        val left = words.minOf { it.lineBounds.left }
+        val right = words.maxOf { it.lineBounds.right }
+        val top = words.minOf { it.lineBounds.top }
+        val bottom = words.maxOf { it.lineBounds.bottom }
+        return bottom - top > max(right - left, 1) * 2
     }
 
     private fun currentScreenWidth(): Int {
@@ -449,6 +678,8 @@ class OverlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "overlay_button"
         private const val NOTIFICATION_ID = 1002
+        private const val KEY_WORD_LAYER_OFFSET_X = "word_layer_offset_x"
+        private const val KEY_WORD_LAYER_OFFSET_Y = "word_layer_offset_y"
     }
 }
 
@@ -457,7 +688,8 @@ private data class WordRow(
     val height: Int,
     val sourceTop: Int,
     val sourceBottom: Int,
-    val lineLeft: Int
+    val lineLeft: Int,
+    val vertical: Boolean
 )
 
 private data class DisplayWord(
@@ -466,7 +698,8 @@ private data class DisplayWord(
     val top: Int,
     val width: Int,
     val height: Int,
-    val textSizePx: Float
+    val textSizePx: Float,
+    val isPhrase: Boolean
 )
 
 private class WordOverlayView(
@@ -474,6 +707,11 @@ private class WordOverlayView(
     private val words: List<DisplayWord>,
     private val onWordClick: (RecognizedWord) -> Unit
 ) : View(context) {
+    var offsetX: Int = 0
+        private set
+    var offsetY: Int = 0
+        private set
+
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFF00F5FF.toInt()
         isFakeBoldText = true
@@ -481,20 +719,28 @@ private class WordOverlayView(
     }
     private val touchRects = mutableListOf<Pair<RectF, RecognizedWord>>()
 
+    fun setOffset(x: Int, y: Int) {
+        offsetX = x
+        offsetY = y
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         touchRects.clear()
         words.forEach { item ->
             textPaint.textSize = item.textSizePx
+            textPaint.color = if (item.isPhrase) 0xFFFFD166.toInt() else 0xFF00F5FF.toInt()
             val metrics = textPaint.fontMetrics
-            val baseline = item.top + (item.height - metrics.bottom + metrics.top) / 2f - metrics.top
-            val x = item.left.toFloat()
+            val top = item.top + offsetY
+            val baseline = top + (item.height - metrics.bottom + metrics.top) / 2f - metrics.top
+            val x = (item.left + offsetX).toFloat()
             canvas.drawText(item.word.text, x, baseline, textPaint)
             touchRects += RectF(
-                x - 8f,
-                item.top.toFloat(),
-                x + maxOf(textPaint.measureText(item.word.text), item.width.toFloat()) + 8f,
-                (item.top + item.height).toFloat()
+                x - 24f,
+                top - 28f,
+                x + maxOf(textPaint.measureText(item.word.text), item.width.toFloat()) + 24f,
+                top + item.height + 28f
             ) to item.word
         }
     }
@@ -502,10 +748,30 @@ private class WordOverlayView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.action != MotionEvent.ACTION_UP) return true
         val hit = touchRects.lastOrNull { (rect, _) -> rect.contains(event.x, event.y) }?.second
+            ?: nearestWordOnSameLine(event.x, event.y)
         if (hit != null) {
             onWordClick(hit)
             return true
         }
-        return false
+        return true
+    }
+
+    private fun nearestWordOnSameLine(x: Float, y: Float): RecognizedWord? {
+        val nearest = touchRects
+            .filter { (rect, _) -> y >= rect.top - 48f && y <= rect.bottom + 48f }
+            .minByOrNull { (rect, _) ->
+                when {
+                    x < rect.left -> rect.left - x
+                    x > rect.right -> x - rect.right
+                    else -> 0f
+                }
+            }
+            ?: return null
+        val distance = when {
+            x < nearest.first.left -> nearest.first.left - x
+            x > nearest.first.right -> x - nearest.first.right
+            else -> 0f
+        }
+        return nearest.second.takeIf { distance <= 180f }
     }
 }

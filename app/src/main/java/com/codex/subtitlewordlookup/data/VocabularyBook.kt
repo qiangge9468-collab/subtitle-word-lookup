@@ -17,6 +17,13 @@ data class VocabularyEntry(
     val lastSeenAt: Long
 )
 
+data class VocabularyDaySummary(
+    val date: String,
+    val entryCount: Int,
+    val lookupCount: Int,
+    val lastSeenAt: Long
+)
+
 class VocabularyBook(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     DB_NAME,
@@ -47,7 +54,7 @@ class VocabularyBook(context: Context) : SQLiteOpenHelper(
     }
 
     fun record(meaning: WordMeaning) {
-        val cleaned = meaning.word.lowercase(Locale.US).replace(Regex("[^a-z']"), "")
+        val cleaned = cleanLookupTerm(meaning.word)
         if (cleaned.isBlank()) return
         val now = System.currentTimeMillis()
         val date = dayFormat.format(Date(now))
@@ -83,6 +90,59 @@ class VocabularyBook(context: Context) : SQLiteOpenHelper(
             writableDatabase.setTransactionSuccessful()
         } finally {
             writableDatabase.endTransaction()
+        }
+    }
+
+    fun daySummaries(limitDays: Int = 60): List<VocabularyDaySummary> {
+        return readableDatabase.rawQuery(
+            """
+            SELECT date, COUNT(*) AS entry_count, SUM(lookup_count) AS lookup_count, MAX(last_seen_at) AS last_seen_at
+            FROM entries
+            GROUP BY date
+            ORDER BY date DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limitDays.toString())
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        VocabularyDaySummary(
+                            date = cursor.getString(0).orEmpty(),
+                            entryCount = cursor.getInt(1),
+                            lookupCount = cursor.getInt(2),
+                            lastSeenAt = cursor.getLong(3)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun entriesForDate(date: String): List<VocabularyEntry> {
+        return readableDatabase.rawQuery(
+            """
+            SELECT word, phonetic, meaning, date, lookup_count, last_seen_at
+            FROM entries
+            WHERE date = ?
+            ORDER BY last_seen_at DESC
+            """.trimIndent(),
+            arrayOf(date)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        VocabularyEntry(
+                            word = cursor.getString(0).orEmpty(),
+                            phonetic = cursor.getString(1).orEmpty(),
+                            meaning = cursor.getString(2).orEmpty(),
+                            date = cursor.getString(3).orEmpty(),
+                            lookupCount = cursor.getInt(4),
+                            lastSeenAt = cursor.getLong(5)
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -122,6 +182,14 @@ class VocabularyBook(context: Context) : SQLiteOpenHelper(
         ).use { cursor ->
             if (cursor.moveToFirst()) cursor.getInt(0) else 0
         }
+    }
+
+    private fun cleanLookupTerm(term: String): String {
+        return term
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z'\\-\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     companion object {

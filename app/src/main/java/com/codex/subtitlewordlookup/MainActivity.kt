@@ -30,6 +30,7 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private var captureRequestInFlight = false
     private var showingVocabularyBook = false
+    private var selectedVocabularyDate: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,7 +41,9 @@ class MainActivity : Activity() {
     }
 
     override fun onBackPressed() {
-        if (showingVocabularyBook) {
+        if (selectedVocabularyDate != null) {
+            showVocabularyBook()
+        } else if (showingVocabularyBook) {
             buildUi()
         } else {
             super.onBackPressed()
@@ -136,6 +139,7 @@ class MainActivity : Activity() {
         root.addView(secondaryButton("查看生词本") { showVocabularyBook() })
 
         addTimeoutSetting(root)
+        addDefinitionTimeoutSetting(root)
 
         val tips = TextView(this).apply {
             text = "使用方式：授权屏幕识别时请选择共享整个屏幕。再打开英文字幕，点屏幕上的“识别”悬浮按钮；识别出的单词会覆盖在字幕位置，点单词即可看中文释义。"
@@ -148,6 +152,7 @@ class MainActivity : Activity() {
 
         setContentView(root)
         showingVocabularyBook = false
+        selectedVocabularyDate = null
         updateStatus()
     }
 
@@ -209,6 +214,45 @@ class MainActivity : Activity() {
         root.addView(seekBar, LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
+    private fun addDefinitionTimeoutSetting(root: LinearLayout) {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val savedSeconds = prefs.getInt(
+            KEY_DEFINITION_CARD_TIMEOUT_SECONDS,
+            DEFAULT_DEFINITION_CARD_TIMEOUT_SECONDS
+        ).coerceIn(MIN_DEFINITION_CARD_TIMEOUT_SECONDS, MAX_DEFINITION_CARD_TIMEOUT_SECONDS)
+
+        val label = TextView(this).apply {
+            textSize = 15f
+            setTextColor(0xFF334044.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, 18, 0, 4)
+        }
+        fun updateLabel(seconds: Int) {
+            label.text = "中文释义停留时间：${seconds} 秒"
+        }
+        updateLabel(savedSeconds)
+        root.addView(label, LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+        val seekBar = SeekBar(this).apply {
+            max = MAX_DEFINITION_CARD_TIMEOUT_SECONDS - MIN_DEFINITION_CARD_TIMEOUT_SECONDS
+            progress = savedSeconds - MIN_DEFINITION_CARD_TIMEOUT_SECONDS
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val seconds = MIN_DEFINITION_CARD_TIMEOUT_SECONDS + progress
+                    updateLabel(seconds)
+                    if (fromUser) {
+                        prefs.edit().putInt(KEY_DEFINITION_CARD_TIMEOUT_SECONDS, seconds).apply()
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        root.addView(seekBar, LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
     private fun updateStatus() {
         val overlay = if (Settings.canDrawOverlays(this)) "已开启" else "未开启"
         statusText.text = "悬浮窗权限：$overlay\n屏幕识别：授权时必须选择共享整个屏幕"
@@ -216,8 +260,9 @@ class MainActivity : Activity() {
 
     private fun showVocabularyBook() {
         showingVocabularyBook = true
+        selectedVocabularyDate = null
         val book = VocabularyBook(this)
-        val entries = book.recentEntries()
+        val summaries = book.daySummaries()
         book.close()
 
         val root = LinearLayout(this).apply {
@@ -241,42 +286,31 @@ class MainActivity : Activity() {
             setPadding(0, 24, 0, 24)
         }
 
-        if (entries.isEmpty()) {
+        if (summaries.isEmpty()) {
             list.addView(TextView(this).apply {
-                text = "还没有记录。看视频时点击单词查看释义后，会自动按日期保存到这里。"
+                text = "还没有记录。看视频时点击单词或短语查看释义后，会自动按日期保存到这里。"
                 textSize = 16f
                 setTextColor(0xFF59686D.toInt())
                 gravity = Gravity.CENTER
                 setPadding(0, 80, 0, 0)
             })
         } else {
-            entries.groupBy { it.date }.forEach { (date, dayEntries) ->
-                list.addView(TextView(this).apply {
-                    text = date
-                    textSize = 20f
-                    setTextColor(0xFF0B7A75.toInt())
-                    setPadding(0, 22, 0, 8)
-                })
-                dayEntries.forEach { entry ->
-                    val itemParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        setMargins(0, 0, 0, 10)
-                    }
-                    list.addView(TextView(this).apply {
-                        text = buildString {
-                            append(entry.word)
-                            if (entry.phonetic.isNotBlank()) append("  /").append(entry.phonetic).append("/")
-                            if (entry.lookupCount > 1) append("  ×").append(entry.lookupCount)
-                            append("\n").append(entry.meaning)
-                        }
-                        textSize = 15f
-                        setTextColor(0xFF102027.toInt())
-                        setBackgroundColor(0xFFFFFFFF.toInt())
-                        setPadding(22, 18, 22, 18)
-                    }, itemParams)
+            summaries.forEach { summary ->
+                val itemParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    setMargins(0, 0, 0, 12)
                 }
+                list.addView(Button(this).apply {
+                    text = "${summary.date}    ${summary.entryCount} 个单词/短语"
+                    textSize = 17f
+                    isAllCaps = false
+                    setTextColor(0xFF102027.toInt())
+                    setBackgroundColor(0xFFFFFFFF.toInt())
+                    setPadding(22, 18, 22, 18)
+                    setOnClickListener { showVocabularyDay(summary.date) }
+                }, itemParams)
             }
         }
 
@@ -294,6 +328,68 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
+    private fun showVocabularyDay(date: String) {
+        showingVocabularyBook = true
+        selectedVocabularyDate = date
+        val book = VocabularyBook(this)
+        val entries = book.entriesForDate(date)
+        book.close()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(42, 56, 42, 42)
+            setBackgroundColor(0xFFF6F8F8.toInt())
+        }
+
+        val title = TextView(this).apply {
+            text = "$date  (${entries.size} 个)"
+            textSize = 24f
+            setTextColor(0xFF102027.toInt())
+            gravity = Gravity.CENTER
+        }
+        root.addView(title, LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+        root.addView(secondaryButton("返回日期列表") { showVocabularyBook() })
+
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 24, 0, 24)
+        }
+
+        entries.forEach { entry ->
+            val itemParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 0, 0, 10)
+            }
+            list.addView(TextView(this).apply {
+                text = buildString {
+                    append(entry.word)
+                    if (entry.phonetic.isNotBlank()) append("  /").append(entry.phonetic).append("/")
+                    if (entry.lookupCount > 1) append("  ×").append(entry.lookupCount)
+                    append("\n").append(entry.meaning)
+                }
+                textSize = 15f
+                setTextColor(0xFF102027.toInt())
+                setBackgroundColor(0xFFFFFFFF.toInt())
+                setPadding(22, 18, 22, 18)
+            }, itemParams)
+        }
+
+        val scroll = ScrollView(this).apply {
+            addView(list)
+        }
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+        setContentView(root)
+    }
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
@@ -318,8 +414,12 @@ class MainActivity : Activity() {
         const val ACTION_REQUEST_CAPTURE = "com.codex.subtitlewordlookup.REQUEST_CAPTURE"
         const val PREFS_NAME = "subtitle_word_lookup_settings"
         const val KEY_WORD_LAYER_TIMEOUT_SECONDS = "word_layer_timeout_seconds"
+        const val KEY_DEFINITION_CARD_TIMEOUT_SECONDS = "definition_card_timeout_seconds"
         const val MIN_WORD_LAYER_TIMEOUT_SECONDS = 5
         const val MAX_WORD_LAYER_TIMEOUT_SECONDS = 60
         const val DEFAULT_WORD_LAYER_TIMEOUT_SECONDS = 30
+        const val MIN_DEFINITION_CARD_TIMEOUT_SECONDS = 3
+        const val MAX_DEFINITION_CARD_TIMEOUT_SECONDS = 30
+        const val DEFAULT_DEFINITION_CARD_TIMEOUT_SECONDS = 8
     }
 }
