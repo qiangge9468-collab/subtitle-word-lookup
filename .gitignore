@@ -27,3 +27,7 @@ Thumbs.db
 tools/ECDICT/.git/
 tools/ECDICT/stardict.7z
 tools/ECDICT/
+
+# Python generated files
+__pycache__/
+*.py[cod]

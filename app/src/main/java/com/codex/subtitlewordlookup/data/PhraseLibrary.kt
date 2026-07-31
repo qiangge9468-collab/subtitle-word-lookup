@@ -5,17 +5,28 @@ import java.util.Locale
 data class PhraseDefinition(
     val canonical: String,
     val meaning: String,
-    val example: String = ""
+    val example: String = "",
+    val type: String = "phrase"
 )
 
 data class PhraseMatch(
     val startIndex: Int,
     val endIndex: Int,
     val text: String,
-    val definition: PhraseDefinition
+    val definition: PhraseDefinition,
+    val priority: Int = 100
 )
 
 object PhraseLibrary {
+    private val separableCanonicals = setOf(
+        "back up", "bring back", "call back", "calm down", "check out", "figure out",
+        "fill in", "fill out", "find out", "give away", "give back", "let down", "pick up",
+        "point out", "pull out", "put away", "put down", "put on", "put out", "put up",
+        "read out", "set up", "show around", "slow down", "speed up", "take away", "take off",
+        "take out", "throw away", "throw out", "turn down", "turn off", "turn on", "turn up",
+        "wake up", "warm up", "write down"
+    )
+
     private val entries = listOf(
         entry("such as", "例如；诸如", exact("such"), exact("as")),
         entry("because of", "因为；由于", exact("because"), exact("of")),
@@ -212,6 +223,10 @@ object PhraseLibrary {
         entry("slow down", "慢下来；减速", forms("slow"), exact("down")),
         entry("speed up", "加速", forms("speed"), exact("up")),
         entry("back up", "支持；倒车；备份", forms("back"), exact("up")),
+        entry("head down to", "前往；朝……方向去", forms("head"), exact("down"), exact("to"), type = "learning_chunk", priority = 96),
+        entry("head down", "前往；往下走；朝……方向去", forms("head"), exact("down"), type = "learning_chunk", priority = 92),
+        entry("head up to", "前往；朝……方向去", forms("head"), exact("up"), exact("to"), type = "learning_chunk", priority = 94),
+        entry("head over to", "前往；到……去", forms("head"), exact("over"), exact("to"), type = "learning_chunk", priority = 94),
         entry("head back", "返回", forms("head"), exact("back")),
         entry("head out", "出发；离开", forms("head"), exact("out")),
         entry("sign up", "报名；注册", forms("sign"), exact("up")),
@@ -235,23 +250,50 @@ object PhraseLibrary {
         val matches = mutableListOf<PhraseMatch>()
         for (index in tokens.indices) {
             if (used[index] || tokens[index].isBlank()) continue
-            val entry = entries.firstOrNull { phrase ->
+            val candidates = mutableListOf<PhraseMatch>()
+            entries.filter { phrase ->
                 index + phrase.patterns.size <= tokens.size &&
                     phrase.patterns.indices.all { offset ->
-                        !used[index + offset] && phrase.patterns[offset].matches(tokens[index + offset])
+                        phrase.patterns[offset].matches(tokens[index + offset])
                     }
-            } ?: continue
-            val end = index + entry.patterns.size
-            for (i in index until end) used[i] = true
-            matches += PhraseMatch(
-                startIndex = index,
-                endIndex = end,
-                text = rawTokens.subList(index, end).joinToString(" ") { it.trim() },
-                definition = entry.definition
-            )
+            }.forEach { entry ->
+                candidates += createMatch(rawTokens, index, index + entry.patterns.size, entry)
+            }
+            entries.asSequence()
+                .filter { it.separable && it.patterns.size == 2 && it.patterns[0].matches(tokens[index]) }
+                .forEach { entry ->
+                    val lastParticleIndex = minOf(index + entry.maxGap + 1, tokens.lastIndex)
+                    for (particleIndex in index + 2..lastParticleIndex) {
+                        if (entry.patterns[1].matches(tokens[particleIndex])) {
+                            candidates += createMatch(rawTokens, index, particleIndex + 1, entry, 4)
+                            break
+                        }
+                    }
+                }
+            val candidate = candidates
+                .filter { match -> (match.startIndex until match.endIndex).none { used[it] } }
+                .maxWithOrNull(compareBy<PhraseMatch> { it.priority }
+                    .thenBy { it.endIndex - it.startIndex }
+                    .thenBy { it.definition.canonical.length }) ?: continue
+            for (i in candidate.startIndex until candidate.endIndex) used[i] = true
+            matches += candidate
         }
         return matches.sortedBy { it.startIndex }
     }
+
+    private fun createMatch(
+        rawTokens: List<String>,
+        start: Int,
+        end: Int,
+        entry: PhrasePattern,
+        priorityPenalty: Int = 0
+    ) = PhraseMatch(
+        startIndex = start,
+        endIndex = end,
+        text = rawTokens.subList(start, end).joinToString(" ") { it.trim() },
+        definition = entry.definition,
+        priority = entry.priority - priorityPenalty
+    )
 
     private fun tokenize(text: String): List<String> {
         return text.split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -267,18 +309,26 @@ object PhraseLibrary {
 
     private data class PhrasePattern(
         val definition: PhraseDefinition,
-        val patterns: List<Regex>
+        val patterns: List<Regex>,
+        val separable: Boolean,
+        val maxGap: Int,
+        val priority: Int
     )
 
     private fun entry(
         canonical: String,
         meaning: String,
         vararg tokenPatterns: Regex,
-        example: String = ""
+        example: String = "",
+        type: String = "phrase",
+        priority: Int = 100
     ): PhrasePattern {
         return PhrasePattern(
-            definition = PhraseDefinition(canonical = canonical, meaning = meaning, example = example),
-            patterns = tokenPatterns.toList()
+            definition = PhraseDefinition(canonical = canonical, meaning = meaning, example = example, type = type),
+            patterns = tokenPatterns.toList(),
+            separable = canonical in separableCanonicals,
+            maxGap = if (canonical in separableCanonicals) 4 else 0,
+            priority = priority
         )
     }
 
