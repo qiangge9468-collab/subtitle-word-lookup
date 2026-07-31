@@ -26,7 +26,6 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.codex.subtitlewordlookup.MainActivity
 import com.codex.subtitlewordlookup.data.Dictionary
-import com.codex.subtitlewordlookup.data.PhraseLibrary
 import com.codex.subtitlewordlookup.data.PhraseMatch
 import com.codex.subtitlewordlookup.data.VocabularyBook
 import com.codex.subtitlewordlookup.ocr.OcrBus
@@ -508,7 +507,7 @@ class OverlayService : Service() {
     }
 
     private fun rowPhraseMatches(row: WordRow): List<PhraseMatch> {
-        return PhraseLibrary.findMatches(row.words.map { it.lookupText })
+        return dictionary.findPhraseMatches(row.words.map { it.lookupText })
     }
 
     private fun phraseRowHeight(row: WordRow, matches: List<PhraseMatch>): Int {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.codex.subtitlewordlookup"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 10
+        versionName = "1.0.0"
     }
 
     compileOptions {
@@ -23,10 +23,17 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    androidResources {
+        // Keep the v0.2.0 source asset in the repository without packaging it twice.
+        ignoreAssetsPattern = "dictionary.db"
+    }
 }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")
+
+    testImplementation("junit:junit:4.13.2")
 }

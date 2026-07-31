@@ -19,6 +19,8 @@ class Dictionary(context: Context) {
     private val database: SQLiteDatabase? by lazy {
         openBundledDatabase(context)
     }
+    private val supportsPhraseTable: Boolean by lazy { tableExists("phrases") }
+    private val supportsWordFormsTable: Boolean by lazy { tableExists("word_forms") }
 
     fun close() {
         database?.close()
@@ -51,11 +53,12 @@ class Dictionary(context: Context) {
     }
 
     private fun openBundledDatabase(context: Context): SQLiteDatabase? {
-        val dbName = "dictionary.db"
-        val dbFile = File(context.filesDir, dbName)
+        val assetName = "dictionary-v1.db"
+        // Versioned copy name forces existing v0.2.0 installs to receive the v1.0.0 dictionary.
+        val dbFile = File(context.filesDir, "dictionary_v1_0_0.db")
         return runCatching {
             if (!dbFile.exists()) {
-                context.assets.open(dbName).use { input ->
+                context.assets.open(assetName).use { input ->
                     dbFile.outputStream().use { output -> input.copyTo(output) }
                 }
             }
@@ -131,7 +134,7 @@ class Dictionary(context: Context) {
         val direct = entries[cleaned]
         if (direct != null) return direct
 
-        val lemma = guessLemma(cleaned)
+        val lemma = lemmaFor(cleaned)
         lookupDatabase(lemma)?.let { base ->
             return if (lemma == cleaned) base else base.copy(word = cleaned, meaning = "${base.meaning}（原形：$lemma）")
         }
@@ -154,13 +157,20 @@ class Dictionary(context: Context) {
                 example = phrase.example
             )
         }
+        lookupPhraseDatabase(cleaned)?.let { phrase ->
+            return WordMeaning(
+                word = phrase.definition.canonical,
+                meaning = phrase.definition.meaning,
+                example = phrase.definition.example
+            )
+        }
         lookupDatabase(cleaned)?.let { return it }
         entries[cleaned]?.let { return it }
 
         val wordHints = cleaned
             .split(' ')
             .mapNotNull { word ->
-                lookupDatabase(word) ?: entries[word] ?: entries[guessLemma(word)]
+                lookupDatabase(word) ?: entries[word] ?: entries[lemmaFor(word)]
             }
             .take(4)
 
@@ -174,6 +184,97 @@ class Dictionary(context: Context) {
             word = cleaned.ifBlank { rawText },
             meaning = "Phrase / subtitle segment\n$hintText"
         )
+    }
+
+    fun findPhraseMatches(rawTokens: List<String>): List<PhraseMatch> {
+        val candidates = PhraseLibrary.findMatches(rawTokens).toMutableList()
+        if (supportsPhraseTable) {
+            val normalized = rawTokens.map(EnglishLemmatizer::normalize)
+            for (start in normalized.indices) {
+                val maxLength = minOf(5, normalized.size - start)
+                for (length in maxLength downTo 2) {
+                    val end = start + length
+                    val surface = normalized.subList(start, end)
+                    val lookupKeys = buildList {
+                        add(surface.joinToString(" "))
+                        add((listOf(lemmaFor(surface.first())) + surface.drop(1)).joinToString(" "))
+                        add(surface.map(::lemmaFor).joinToString(" "))
+                    }.distinct()
+                    val record = lookupKeys.firstNotNullOfOrNull(::lookupPhraseDatabase) ?: continue
+                    candidates += PhraseMatch(
+                        startIndex = start,
+                        endIndex = end,
+                        text = rawTokens.subList(start, end).joinToString(" ") { it.trim() },
+                        definition = record.definition,
+                        priority = record.priority
+                    )
+                    break
+                }
+            }
+        }
+        val used = BooleanArray(rawTokens.size)
+        return candidates
+            .sortedWith(compareByDescending<PhraseMatch> { it.priority }
+                .thenByDescending { it.endIndex - it.startIndex }
+                .thenBy { it.startIndex })
+            .filter { match ->
+                val available = (match.startIndex until match.endIndex).none { used[it] }
+                if (available) {
+                    for (index in match.startIndex until match.endIndex) used[index] = true
+                }
+                available
+            }
+            .sortedBy { it.startIndex }
+    }
+
+    private data class PhraseRecord(val definition: PhraseDefinition, val priority: Int)
+
+    private fun lookupPhraseDatabase(normalized: String): PhraseRecord? {
+        if (!supportsPhraseTable || normalized.isBlank()) return null
+        val db = database ?: return null
+        return db.rawQuery(
+            """
+            SELECT canonical, meaning, example, type, priority
+            FROM phrases WHERE normalized = ? LIMIT 1
+            """.trimIndent(),
+            arrayOf(normalized)
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            PhraseRecord(
+                definition = PhraseDefinition(
+                    canonical = cursor.getString(0).orEmpty(),
+                    meaning = cursor.getString(1).orEmpty(),
+                    example = cursor.getString(2).orEmpty(),
+                    type = cursor.getString(3).orEmpty().ifBlank { "phrase" }
+                ),
+                priority = cursor.getInt(4)
+            )
+        }
+    }
+
+    private fun lemmaFor(word: String): String {
+        val normalized = EnglishLemmatizer.normalize(word)
+        if (normalized.isBlank()) return normalized
+        if (supportsWordFormsTable) {
+            val db = database
+            if (db != null) {
+                db.rawQuery(
+                    "SELECT lemma FROM word_forms WHERE surface = ? LIMIT 1",
+                    arrayOf(normalized)
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) return cursor.getString(0).orEmpty().ifBlank { normalized }
+                }
+            }
+        }
+        return EnglishLemmatizer.lemma(normalized)
+    }
+
+    private fun tableExists(name: String): Boolean {
+        val db = database ?: return false
+        return db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            arrayOf(name)
+        ).use { it.moveToFirst() }
     }
 
     private fun lookupDatabase(word: String): WordMeaning? {
@@ -192,16 +293,6 @@ class Dictionary(context: Context) {
                 meaning = translation.ifBlank { definition.ifBlank { "词库中有该词，但暂无中文释义。" } },
                 example = ""
             )
-        }
-    }
-
-    private fun guessLemma(word: String): String {
-        return when {
-            word.endsWith("ies") && word.length > 4 -> word.dropLast(3) + "y"
-            word.endsWith("ing") && word.length > 5 -> word.dropLast(3)
-            word.endsWith("ed") && word.length > 4 -> word.dropLast(2)
-            word.endsWith("s") && word.length > 3 -> word.dropLast(1)
-            else -> word
         }
     }
 

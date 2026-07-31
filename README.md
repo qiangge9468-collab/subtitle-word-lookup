@@ -17,6 +17,16 @@
 
 ## 版本说明
 
+### v1.0.0
+
+- 短语识别改为分层方案：内置高质量规则、SQLite 多词条最长匹配和学习型词块共同工作。
+- 新增英语词形还原，支持 `headed → head`、`went → go`、`taken → take`、`making → make` 等规则与不规则变化。
+- 新增可分离短语动词识别，例如 `check that lake out → check out`、`take your jacket off → take off`。
+- 新增 `head down to`、`head up to`、`head over to` 等字幕常见方向词块。
+- 词典数据库新增 `word_forms` 和 `phrases` 表；构建脚本会保留并筛选 ECDICT 的 2～5 词多词条。
+- 数据库副本改用 v1.0.0 版本名，覆盖升级时不会继续读取 v0.2.0 遗留数据库。
+- 新增短语匹配、词形还原和词典构建回归测试。
+
 ### v0.2.0
 
 - 生词本改为按日期汇总，首页显示每天查过的单词/短语数量，点击日期可查看当天明细和查询次数。
@@ -111,8 +121,8 @@ app/build/outputs/apk/debug/app-debug.apk
 发布一个新版本：
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 GitHub Actions 会自动构建 `subtitle-word-lookup.apk` 并上传到对应的 GitHub Release。
@@ -125,23 +135,51 @@ app/src/main/java/com/codex/subtitlewordlookup/
   overlay/OverlayService.kt       悬浮按钮、识别结果显示、点词弹窗
   ocr/ScreenCaptureService.kt     屏幕截图、ML Kit OCR、字幕候选筛选
   ocr/OcrBus.kt                   OCR 结果分发
-  data/Dictionary.kt              离线词典查询
+  data/Dictionary.kt              离线词典、lemma 和数据库短语查询
+  data/EnglishLemmatizer.kt       英语规则/不规则词形还原兜底
+  data/PhraseLibrary.kt           内置短语、可分离结构和学习词块
   data/VocabularyBook.kt          生词本记录
 app/src/main/assets/
-  dictionary.db                   离线英汉词典数据库
+  dictionary-v1.db                v1.0.0 离线单词、词形与短语数据库
 ```
 
 ## 词典数据
 
-当前 App 已内置生成好的 `app/src/main/assets/dictionary.db`，可直接离线查询。
+当前 App 已内置生成好的 `app/src/main/assets/dictionary-v1.db`，可直接离线查询。v0.2.0 的 `dictionary.db` 仍保留在仓库中，但 v1.0.0 构建时不会重复打包。
+
+v1.0.0 数据库包含三类数据：
+
+- `entries`：单词、音标和英汉释义。
+- `word_forms`：表面词形到 lemma 的映射。
+- `phrases`：约 1.6 万条经过动词结构筛选的 2～5 词表达，以及标准形式、类型、优先级和来源。
+
+运行时优先使用数据库词形表；旧数据库没有该表时，会使用 App 内置的不规则词形表和规则还原。
 
 如果需要重新生成词典数据库，可以从 ECDICT 项目下载 `ecdict.csv`，放到 `tools/ECDICT/ecdict.csv`，然后执行：
 
 ```powershell
-python tools/build_dictionary_db.py tools/ECDICT/ecdict.csv app/src/main/assets/dictionary.db
+python tools/build_dictionary_db.py tools/ECDICT/ecdict.csv app/src/main/assets/dictionary-v1.db
 ```
 
 ECDICT 是 Free English to Chinese Dictionary Database。重新分发或替换词典数据时，请同时遵守对应数据源的授权说明。
+
+构建脚本会过滤大写专名、超过 5 个词的长条目和包含异常字符的多词条。内置 `PhraseLibrary` 仍作为高优先级修正层，用于可分离属性、学习词块和更适合中文学习者的释义。
+
+## 测试
+
+运行 Kotlin 单元测试和 Debug APK 构建：
+
+```powershell
+.\gradlew.bat testDebugUnitTest assembleDebug
+```
+
+运行词典构建脚本回归测试：
+
+```powershell
+python -m unittest tools/test_build_dictionary_db.py
+```
+
+重点回归场景包括 `headed down to`、`went through`、`check it out`、`check that lake out`，以及相邻的 `have to check out`。
 
 ## 当前限制
 
